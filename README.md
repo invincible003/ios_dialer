@@ -1,3 +1,11 @@
+
+NEED ROOT ACCESS !!! Non Root version may come in near future
+Steps to get full Access 
+1. Grant Root Access to app 
+2. Open Settings by tapping Three Dot Button at bottom bar
+3. Click Default Phone App -> Make IosDialer as default app
+
+
 <div align="center">
   <img src="docs/icon.png" alt="iOS Dialer Icon" width="128" height="128" />
 
