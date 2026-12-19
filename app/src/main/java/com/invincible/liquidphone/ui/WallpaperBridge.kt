@@ -12,12 +12,15 @@ import android.os.Build
 import android.view.WindowManager
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import com.invincible.liquidphone.util.RootHelper
 import java.io.File
 
 object WallpaperBridge {
 
     @Volatile
     private var memoryCache: ImageBitmap? = null
+
+    fun getMemoryCached(): ImageBitmap? = memoryCache
 
     fun enableNativeWindowBlur(activity: Activity, blurRadiusPx: Int = 110) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -31,7 +34,15 @@ object WallpaperBridge {
         }
     }
 
-    fun loadDeviceWallpaper(context: Context, forceRefresh: Boolean = false): ImageBitmap? {
+    /**
+     * Loads and scales device wallpaper. Always call from a background thread (Dispatchers.IO).
+     * Never spawns `su` unless [allowRootFallback] is true (root mode enabled).
+     */
+    fun loadDeviceWallpaper(
+        context: Context,
+        forceRefresh: Boolean = false,
+        allowRootFallback: Boolean = AppPrefs.isRootMode(context)
+    ): ImageBitmap? {
         if (!forceRefresh) {
             memoryCache?.let { return it }
         }
@@ -55,19 +66,17 @@ object WallpaperBridge {
             }
         }
 
-        // 2. Refresh via root shell only when cache doesn't exist yet or user requested Refresh
-        runCatching {
-            val cmd = "cp /data/system/users/0/wallpaper ${cachedFile.absolutePath} && chmod 644 ${cachedFile.absolutePath}"
-            val proc = ProcessBuilder("su", "-c", cmd).redirectErrorStream(true).start()
-            proc.waitFor()
-        }
-        if (cachedFile.exists() && cachedFile.length() > 0L) {
-            decodeScaledFile(cachedFile, 540)?.let {
-                memoryCache = it
-                return it
+        // 2. Refresh via root shell ONLY when root mode is enabled
+        if (allowRootFallback) {
+            RootHelper.copyWallpaperToCacheWithRoot(cachedFile)
+            if (cachedFile.exists() && cachedFile.length() > 0L) {
+                decodeScaledFile(cachedFile, 540)?.let {
+                    memoryCache = it
+                    return it
+                }
             }
         }
-        return null
+        return memoryCache
     }
 
     private fun decodeScaledFile(file: File, maxDim: Int): ImageBitmap? {

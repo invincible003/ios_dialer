@@ -52,11 +52,13 @@ class InCallActivity : ComponentActivity() {
         setContent {
             LiquidPhoneTheme {
                 val realState by CallController.uiState.collectAsState()
-                var wallpaper by remember { mutableStateOf<ImageBitmap?>(null) }
+                var wallpaper by remember { mutableStateOf(WallpaperBridge.getMemoryCached()) }
 
                 LaunchedEffect(Unit) {
-                    wallpaper = withContext(Dispatchers.IO) {
-                        WallpaperBridge.loadDeviceWallpaper(this@InCallActivity)
+                    if (wallpaper == null) {
+                        wallpaper = withContext(Dispatchers.IO) {
+                            WallpaperBridge.loadDeviceWallpaper(this@InCallActivity)
+                        }
                     }
                 }
 

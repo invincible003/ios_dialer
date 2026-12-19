@@ -4,6 +4,7 @@ import android.Manifest
 import android.app.role.RoleManager
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -163,6 +164,7 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import com.invincible.liquidphone.telecom.CallController
+import com.invincible.liquidphone.ui.AppPrefs
 import com.invincible.liquidphone.ui.IncomingCallPrefs
 import com.invincible.liquidphone.ui.IncomingCallStyle
 import com.invincible.liquidphone.ui.LiquidBackdropHost
@@ -236,12 +238,54 @@ private object ContactPhotoCache {
 @Immutable
 private data class CallHistoryEntry(
     val id: String,
+    val callLogId: Long = -1L,
     val number: String,
     val callType: Int,
     val typeLabel: String,
     val dateText: String,
     val durationText: String
 )
+
+private class ContactLookupIndex(contacts: List<ContactItem>) {
+    val byLowerName = HashMap<String, ContactItem>(contacts.size * 2)
+    val byLast10Digits = HashMap<String, ContactItem>(contacts.size * 2)
+    val byAllDigits = HashMap<String, ContactItem>(contacts.size * 2)
+
+    init {
+        for (c in contacts) {
+            byLowerName.putIfAbsent(c.name.lowercase(Locale.getDefault()), c)
+            for (entry in c.numbers) {
+                val digits = entry.number.filter(Char::isDigit)
+                if (digits.isNotEmpty()) {
+                    byAllDigits.putIfAbsent(digits, c)
+                    if (digits.length >= 6) {
+                        byLast10Digits.putIfAbsent(digits.takeLast(10), c)
+                    }
+                }
+            }
+        }
+    }
+
+    fun matchRecent(title: String, number: String): ContactItem? {
+        byLowerName[title.lowercase(Locale.getDefault())]?.let { return it }
+        val digits = number.filter(Char::isDigit)
+        if (digits.length >= 6) {
+            byLast10Digits[digits.takeLast(10)]?.let { return it }
+        }
+        return null
+    }
+
+    fun matchExactDigits(digits: String): ContactItem? {
+        return if (digits.length >= 3) byAllDigits[digits] else null
+    }
+}
+
+private object DialerDataCache {
+    @Volatile
+    var contacts: List<ContactItem> = emptyList()
+    @Volatile
+    var recents: List<RecentItem> = emptyList()
+}
 
 @Immutable
 private data class RecentItem(
@@ -270,6 +314,19 @@ class DialerActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        // First thing on home launch: check one-time onboarding flag before doing any UI or I/O work
+        if (!AppPrefs.isOtaDone(this)) {
+            startActivity(
+                Intent(this, OnboardingActivity::class.java).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+            )
+            overridePendingTransition(0, 0)
+            finish()
+            return
+        }
+
         enableEdgeToEdge()
         WallpaperBridge.enableNativeWindowBlur(this, 120)
         WindowCompat.getInsetsController(window, window.decorView).apply {
@@ -308,16 +365,15 @@ private fun LiquidPhoneRoot(
     val palette = LocalIosGlassPalette.current
     val roleManager = remember { context.getSystemService(RoleManager::class.java) }
 
-    var wallpaper by remember {
-        mutableStateOf(WallpaperBridge.loadDeviceWallpaper(activity, forceRefresh = false))
-    }
+    // Instant first frame: use in-memory cache only, never block main thread with disk/ContentResolver/su I/O
+    var wallpaper by remember { mutableStateOf(WallpaperBridge.getMemoryCached()) }
     var isDefaultDialer by remember {
         mutableStateOf(roleManager?.isRoleHeld(RoleManager.ROLE_DIALER) == true)
     }
     var activeTab by remember { mutableStateOf(PhoneTab.RECENTS) }
     var number by remember(initialNumber) { mutableStateOf(initialNumber) }
-    var contacts by remember { mutableStateOf<List<ContactItem>>(emptyList()) }
-    var recents by remember { mutableStateOf<List<RecentItem>>(emptyList()) }
+    var contacts by remember { mutableStateOf(DialerDataCache.contacts) }
+    var recents by remember { mutableStateOf(DialerDataCache.recents) }
     var selectedContact by remember { mutableStateOf<ContactItem?>(null) }
     var showMoreMenu by remember { mutableStateOf(false) }
     var showSettingsSheet by remember { mutableStateOf(false) }
@@ -333,6 +389,11 @@ private fun LiquidPhoneRoot(
     var hadActiveCall by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
 
+    val contactIndex = remember(contacts) { ContactLookupIndex(contacts) }
+    val favorites = remember(contacts) {
+        contacts.filter { it.isFavorite }.ifEmpty { contacts.take(6) }
+    }
+
     fun refreshDataAsync(includeContacts: Boolean = true) {
         scope.launch {
             if (includeContacts) {
@@ -341,10 +402,13 @@ private fun LiquidPhoneRoot(
                     val rJob = async(Dispatchers.IO) { loadRealCallLogs(context) }
                     cJob.await() to rJob.await()
                 }
+                DialerDataCache.contacts = c
+                DialerDataCache.recents = r
                 if (c != contacts) contacts = c
                 if (r != recents) recents = r
             } else {
                 val r = withContext(Dispatchers.IO) { loadRealCallLogs(context) }
+                DialerDataCache.recents = r
                 if (r != recents) recents = r
             }
         }
@@ -353,6 +417,9 @@ private fun LiquidPhoneRoot(
     // Auto-refresh Call Logs & Contacts whenever returning from a call, adding a contact, or CallLog provider changes
     DisposableEffect(activity, context) {
         val mainHandler = Handler(Looper.getMainLooper())
+        var callLogRegistered = false
+        var contactsRegistered = false
+
         val callLogObserver = object : ContentObserver(mainHandler) {
             override fun onChange(selfChange: Boolean) {
                 refreshDataAsync(includeContacts = false)
@@ -363,26 +430,43 @@ private fun LiquidPhoneRoot(
                 refreshDataAsync(includeContacts = true)
             }
         }
+
+        fun ensureObserversRegistered() {
+            runCatching {
+                if (!callLogRegistered &&
+                    ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CALL_LOG) == PackageManager.PERMISSION_GRANTED
+                ) {
+                    context.contentResolver.registerContentObserver(CallLog.Calls.CONTENT_URI, true, callLogObserver)
+                    callLogRegistered = true
+                }
+                if (!contactsRegistered &&
+                    ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CONTACTS) == PackageManager.PERMISSION_GRANTED
+                ) {
+                    context.contentResolver.registerContentObserver(ContactsContract.Contacts.CONTENT_URI, true, contactsObserver)
+                    contactsRegistered = true
+                }
+            }
+        }
+
+        var skipInitialResumeRefresh = true
         val lifecycleObserver = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 isDefaultDialer = roleManager?.isRoleHeld(RoleManager.ROLE_DIALER) == true
-                refreshDataAsync(includeContacts = true)
+                ensureObserversRegistered()
+                if (skipInitialResumeRefresh) {
+                    skipInitialResumeRefresh = false
+                } else {
+                    refreshDataAsync(includeContacts = true)
+                }
             }
         }
-        runCatching {
-            if (ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CALL_LOG) == PackageManager.PERMISSION_GRANTED) {
-                context.contentResolver.registerContentObserver(CallLog.Calls.CONTENT_URI, true, callLogObserver)
-            }
-            if (ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CONTACTS) == PackageManager.PERMISSION_GRANTED) {
-                context.contentResolver.registerContentObserver(ContactsContract.Contacts.CONTENT_URI, true, contactsObserver)
-            }
-        }
+        ensureObserversRegistered()
         activity.lifecycle.addObserver(lifecycleObserver)
         onDispose {
             activity.lifecycle.removeObserver(lifecycleObserver)
             runCatching {
-                context.contentResolver.unregisterContentObserver(callLogObserver)
-                context.contentResolver.unregisterContentObserver(contactsObserver)
+                if (callLogRegistered) context.contentResolver.unregisterContentObserver(callLogObserver)
+                if (contactsRegistered) context.contentResolver.unregisterContentObserver(contactsObserver)
             }
         }
     }
@@ -417,41 +501,28 @@ private fun LiquidPhoneRoot(
         isDefaultDialer = roleManager?.isRoleHeld(RoleManager.ROLE_DIALER) == true
     }
 
-    val permLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestMultiplePermissions()
-    ) {
-        scope.launch {
-            val (c, r) = coroutineScope {
-                val cJob = async(Dispatchers.IO) { loadRealContacts(context) }
-                val rJob = async(Dispatchers.IO) { loadRealCallLogs(context) }
-                cJob.await() to rJob.await()
-            }
-            contacts = c
-            recents = r
-        }
-    }
-
     LaunchedEffect(Unit) {
         isDefaultDialer = roleManager?.isRoleHeld(RoleManager.ROLE_DIALER) == true
-        coroutineScope {
-            val wpJob = async(Dispatchers.IO) { WallpaperBridge.loadDeviceWallpaper(activity) }
-            val cJob = async(Dispatchers.IO) { loadRealContacts(context) }
-            val rJob = async(Dispatchers.IO) { loadRealCallLogs(context) }
-            wallpaper = wpJob.await()
-            contacts = cJob.await()
-            recents = rJob.await()
+        // Fetch wallpaper, contacts, and call logs in parallel off the main thread
+        launch(Dispatchers.IO) {
+            val wp = WallpaperBridge.loadDeviceWallpaper(activity)
+            withContext(Dispatchers.Main) {
+                if (wp != null) wallpaper = wp
+            }
         }
-        val missing = listOf(
-            Manifest.permission.CALL_PHONE,
-            Manifest.permission.READ_PHONE_STATE,
-            Manifest.permission.READ_CONTACTS,
-            Manifest.permission.READ_CALL_LOG,
-            Manifest.permission.POST_NOTIFICATIONS
-        ).filter {
-            ContextCompat.checkSelfPermission(context, it) != PackageManager.PERMISSION_GRANTED
+        launch(Dispatchers.IO) {
+            val c = loadRealContacts(context)
+            DialerDataCache.contacts = c
+            withContext(Dispatchers.Main) {
+                if (c != contacts) contacts = c
+            }
         }
-        if (missing.isNotEmpty()) {
-            permLauncher.launch(missing.toTypedArray())
+        launch(Dispatchers.IO) {
+            val r = loadRealCallLogs(context)
+            DialerDataCache.recents = r
+            withContext(Dispatchers.Main) {
+                if (r != recents) recents = r
+            }
         }
     }
 
@@ -513,6 +584,13 @@ private fun LiquidPhoneRoot(
                     if (contact == null) {
                         val contentRawLayer = rememberGraphicsLayer()
                         val contentBlurredLayer = rememberGraphicsLayer()
+                        val contentBlurEffect = remember {
+                            BlurEffect(
+                                radiusX = 48f,
+                                radiusY = 48f,
+                                edgeTreatment = TileMode.Mirror
+                            )
+                        }
                         val overlayBackdropState = remember(contentBlurredLayer) {
                             LiquidBackdropState(contentBlurredLayer)
                         }
@@ -526,11 +604,9 @@ private fun LiquidPhoneRoot(
                                             contentRawLayer.record {
                                                 this@drawWithContent.drawContent()
                                             }
-                                            contentBlurredLayer.renderEffect = BlurEffect(
-                                                radiusX = 48f,
-                                                radiusY = 48f,
-                                                edgeTreatment = TileMode.Mirror
-                                            )
+                                            if (contentBlurredLayer.renderEffect != contentBlurEffect) {
+                                                contentBlurredLayer.renderEffect = contentBlurEffect
+                                            }
                                             contentBlurredLayer.record {
                                                 drawLayer(contentRawLayer)
                                             }
@@ -568,9 +644,9 @@ private fun LiquidPhoneRoot(
                                 ) { tab ->
                                     when (tab) {
                                         PhoneTab.RECENTS -> RecentsWithFavoritesSection(
-                                            favorites = contacts.filter { it.isFavorite }.ifEmpty { contacts.take(6) },
+                                            favorites = favorites,
                                             recents = recents,
-                                            contacts = contacts,
+                                            contactIndex = contactIndex,
                                             listState = recentsListState,
                                             onCall = { num ->
                                                 number = num
@@ -613,7 +689,7 @@ private fun LiquidPhoneRoot(
 
                                         PhoneTab.KEYPAD -> DialKeypadSection(
                                             number = number,
-                                            contacts = contacts,
+                                            contactIndex = contactIndex,
                                             onAppend = { ch ->
                                                 if (number.length < 22) number += ch
                                                 if (ch != '+') playLocalDtmf(ch)
@@ -1011,10 +1087,24 @@ private fun LiquidPhoneRoot(
                                 )
                             },
                             onToggleFavorite = {
+                                val nextFavorite = !contact.isFavorite
                                 contacts = contacts.map {
-                                    if (it.id == contact.id) it.copy(isFavorite = !it.isFavorite) else it
+                                    if (it.id == contact.id) it.copy(isFavorite = nextFavorite) else it
                                 }
-                                selectedContact = contact.copy(isFavorite = !contact.isFavorite)
+                                DialerDataCache.contacts = contacts
+                                selectedContact = contact.copy(isFavorite = nextFavorite)
+                                scope.launch(Dispatchers.IO) {
+                                    val saved = setContactFavorite(context, contact.contactId, nextFavorite)
+                                    if (!saved) {
+                                        withContext(Dispatchers.Main) {
+                                            Toast.makeText(
+                                                context,
+                                                "Permission needed to save favorite",
+                                                Toast.LENGTH_SHORT
+                                            ).show()
+                                        }
+                                    }
+                                }
                             }
                         )
                     }
@@ -1028,7 +1118,7 @@ private fun LiquidPhoneRoot(
 private fun RecentsWithFavoritesSection(
     favorites: List<ContactItem>,
     recents: List<RecentItem>,
-    contacts: List<ContactItem>,
+    contactIndex: ContactLookupIndex,
     listState: LazyListState,
     onCall: (String) -> Unit,
     onEditNumber: (String) -> Unit,
@@ -1201,14 +1291,8 @@ private fun RecentsWithFavoritesSection(
                 CallLog.Calls.MISSED_TYPE, CallLog.Calls.REJECTED_TYPE -> Icons.AutoMirrored.Rounded.CallMissed
                 else -> Icons.AutoMirrored.Rounded.CallReceived
             }
-            val normDigits = item.number.filter(Char::isDigit).takeLast(10)
-            val matchedContact = remember(item.id, contacts) {
-                contacts.firstOrNull { c ->
-                    c.name.equals(item.title, ignoreCase = true) ||
-                        (normDigits.length >= 6 && c.numbers.any {
-                            it.number.filter(Char::isDigit).takeLast(10) == normDigits
-                        })
-                }
+            val matchedContact = remember(item.id, contactIndex) {
+                contactIndex.matchRecent(item.title, item.number)
             }
             val profileTarget = remember(item.id, matchedContact) {
                 matchedContact ?: ContactItem(
@@ -2271,7 +2355,7 @@ private fun ContactAvatar(
 @Composable
 private fun DialKeypadSection(
     number: String,
-    contacts: List<ContactItem>,
+    contactIndex: ContactLookupIndex,
     onAppend: (Char) -> Unit,
     onPasteNumber: (String) -> Unit,
     onBackspace: () -> Unit,
@@ -2321,12 +2405,9 @@ private fun DialKeypadSection(
                     overflow = TextOverflow.Ellipsis,
                     textAlign = TextAlign.Center
                 )
-                val digits = number.filter(Char::isDigit)
-                val matched = if (digits.length >= 3) {
-                    contacts.firstOrNull { c ->
-                        c.numbers.any { it.number.filter(Char::isDigit) == digits }
-                    }
-                } else null
+                val matched = remember(number, contactIndex) {
+                    contactIndex.matchExactDigits(number.filter(Char::isDigit))
+                }
                 if (matched != null) {
                     Text(
                         text = matched.name,
@@ -2642,51 +2723,76 @@ private fun clearAllCallLogs(context: Context): Boolean {
     }.getOrDefault(false)
 }
 
+private fun setContactFavorite(context: Context, contactId: Long, starred: Boolean): Boolean {
+    if (contactId <= 0L) return false
+    if (ContextCompat.checkSelfPermission(context, Manifest.permission.WRITE_CONTACTS) !=
+        PackageManager.PERMISSION_GRANTED
+    ) {
+        return false
+    }
+    return runCatching {
+        val values = ContentValues().apply {
+            put(ContactsContract.Contacts.STARRED, if (starred) 1 else 0)
+        }
+        val uri = Uri.withAppendedPath(ContactsContract.Contacts.CONTENT_URI, contactId.toString())
+        context.contentResolver.update(uri, values, null, null) > 0
+    }.getOrDefault(false)
+}
+
 private fun deleteRecentCallLogGroup(context: Context, item: RecentItem): Boolean {
     if (ContextCompat.checkSelfPermission(context, Manifest.permission.WRITE_CALL_LOG) !=
         PackageManager.PERMISSION_GRANTED
     ) {
         return false
     }
-    val targetIsMissed = item.callType == CallLog.Calls.MISSED_TYPE ||
-        item.callType == CallLog.Calls.REJECTED_TYPE
-    val targetKey = if (item.title != item.number) {
-        item.title.lowercase(Locale.getDefault())
+    // Fast path: delete directly by captured _IDs without re-scanning the entire CallLog table
+    val directIds = item.history.mapNotNull { entry ->
+        entry.callLogId.takeIf { it > 0L }?.toString()
+    }.distinct()
+    val idsToDelete = if (directIds.isNotEmpty()) {
+        directIds
     } else {
-        item.number.filter { it.isDigit() }.takeLast(10).ifEmpty { item.title.lowercase(Locale.getDefault()) }
-    }
-    val idsToDelete = mutableListOf<String>()
-    runCatching {
-        context.contentResolver.query(
-            CallLog.Calls.CONTENT_URI,
-            arrayOf(
-                CallLog.Calls._ID,
-                CallLog.Calls.CACHED_NAME,
-                CallLog.Calls.NUMBER,
-                CallLog.Calls.TYPE
-            ),
-            null,
-            null,
-            null
-        )?.use { cursor ->
-            while (cursor.moveToNext()) {
-                val id = cursor.getString(0).orEmpty()
-                val name = cursor.getString(1).orEmpty().trim()
-                val num = cursor.getString(2).orEmpty().trim().ifEmpty { "Unknown" }
-                val type = cursor.getInt(3)
-                val rowMissed = type == CallLog.Calls.MISSED_TYPE ||
-                    type == CallLog.Calls.REJECTED_TYPE
-                val rowTitle = name.ifEmpty { num }
-                val rowKey = if (rowTitle != num) {
-                    rowTitle.lowercase(Locale.getDefault())
-                } else {
-                    num.filter { it.isDigit() }.takeLast(10).ifEmpty { rowTitle.lowercase(Locale.getDefault()) }
-                }
-                if (rowKey == targetKey && rowMissed == targetIsMissed && id.isNotEmpty()) {
-                    idsToDelete += id
+        val targetIsMissed = item.callType == CallLog.Calls.MISSED_TYPE ||
+            item.callType == CallLog.Calls.REJECTED_TYPE
+        val targetKey = if (item.title != item.number) {
+            item.title.lowercase(Locale.getDefault())
+        } else {
+            item.number.filter { it.isDigit() }.takeLast(10).ifEmpty { item.title.lowercase(Locale.getDefault()) }
+        }
+        val collected = mutableListOf<String>()
+        runCatching {
+            context.contentResolver.query(
+                CallLog.Calls.CONTENT_URI,
+                arrayOf(
+                    CallLog.Calls._ID,
+                    CallLog.Calls.CACHED_NAME,
+                    CallLog.Calls.NUMBER,
+                    CallLog.Calls.TYPE
+                ),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                while (cursor.moveToNext()) {
+                    val id = cursor.getString(0).orEmpty()
+                    val name = cursor.getString(1).orEmpty().trim()
+                    val num = cursor.getString(2).orEmpty().trim().ifEmpty { "Unknown" }
+                    val type = cursor.getInt(3)
+                    val rowMissed = type == CallLog.Calls.MISSED_TYPE ||
+                        type == CallLog.Calls.REJECTED_TYPE
+                    val rowTitle = name.ifEmpty { num }
+                    val rowKey = if (rowTitle != num) {
+                        rowTitle.lowercase(Locale.getDefault())
+                    } else {
+                        num.filter { it.isDigit() }.takeLast(10).ifEmpty { rowTitle.lowercase(Locale.getDefault()) }
+                    }
+                    if (rowKey == targetKey && rowMissed == targetIsMissed && id.isNotEmpty()) {
+                        collected += id
+                    }
                 }
             }
         }
+        collected
     }
     if (idsToDelete.isEmpty()) return false
     return runCatching {
@@ -2823,7 +2929,7 @@ private fun loadRealContacts(context: Context): List<ContactItem> {
             null,
             "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} ASC"
         )?.use { cursor ->
-            while (cursor.moveToNext() && grouped.size < 250) {
+            while (cursor.moveToNext() && grouped.size < 2000) {
                 val contactId = cursor.getLong(0)
                 val lookupKey = cursor.getString(1).orEmpty()
                 val name = cursor.getString(2).orEmpty().trim()
@@ -2892,6 +2998,7 @@ private fun loadRealCallLogs(context: Context): List<RecentItem> {
     val raw = mutableListOf<RecentItem>()
     val fmt = SimpleDateFormat("h:mm a", Locale.getDefault())
     val fullFmt = SimpleDateFormat("MMM d • h:mm a", Locale.getDefault())
+    val reusableDate = Date()
     runCatching {
         context.contentResolver.query(
             CallLog.Calls.CONTENT_URI,
@@ -2907,13 +3014,14 @@ private fun loadRealCallLogs(context: Context): List<RecentItem> {
             null,
             "${CallLog.Calls.DATE} DESC"
         )?.use { cursor ->
-            while (cursor.moveToNext() && raw.size < 160) {
-                val id = cursor.getString(0).orEmpty()
+            while (cursor.moveToNext() && raw.size < 400) {
+                val rawId = cursor.getLong(0)
                 val name = cursor.getString(1).orEmpty().trim()
                 val num = cursor.getString(2).orEmpty().trim().ifEmpty { "Unknown" }
                 val type = cursor.getInt(3)
                 val date = cursor.getLong(4)
                 val duration = cursor.getLong(5)
+                reusableDate.time = date
                 val typeLabel = when (type) {
                     CallLog.Calls.OUTGOING_TYPE -> "Outgoing"
                     CallLog.Calls.MISSED_TYPE -> "Missed"
@@ -2923,20 +3031,21 @@ private fun loadRealCallLogs(context: Context): List<RecentItem> {
                 val isMissed = type == CallLog.Calls.MISSED_TYPE ||
                     type == CallLog.Calls.REJECTED_TYPE
                 val hist = CallHistoryEntry(
-                    id = "${id}_$date",
+                    id = "${rawId}_$date",
+                    callLogId = rawId,
                     number = num,
                     callType = type,
                     typeLabel = typeLabel,
-                    dateText = fullFmt.format(Date(date)),
+                    dateText = fullFmt.format(reusableDate),
                     durationText = formatCallDuration(duration, isMissed)
                 )
                 raw += RecentItem(
-                    id = "${id}_$date",
+                    id = "${rawId}_$date",
                     title = name.ifEmpty { num },
                     number = num,
                     callType = type,
                     typeLabel = typeLabel,
-                    time = fmt.format(Date(date)),
+                    time = fmt.format(reusableDate),
                     count = 1,
                     history = listOf(hist)
                 )

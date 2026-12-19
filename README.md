@@ -1,11 +1,3 @@
-
-NEED ROOT ACCESS !!! Non Root version may come in near future
-Steps to get full Access 
-1. Grant Root Access to app 
-2. Open Settings by tapping Three Dot Button at bottom bar
-3. Click Default Phone App -> Make IosDialer as default app
-
-
 <div align="center">
   <img src="docs/icon.png" alt="iOS Dialer Icon" width="128" height="128" />
 
@@ -55,6 +47,13 @@ If you are looking for an **iOS dialer for Android**, **iPhone call screen repla
   - Grouped **A–Z sticky headers** with a fast right-side **A–Z alphabet scrubber**.
   - Full-bleed wallpaper/photo backdrop iOS contact sheet supporting multiple phone numbers and direct jump to Google/System Contacts.
 
+### One-Time Onboarding & Performance
+- **First-Launch Setup (`OnboardingActivity`)**: Launches once on first install (`isOTAdone` persisted in `SharedPreferences` with in-memory cache) — subsequent launches open `DialerActivity` directly.
+  - **Root Mode**: Uses a global mount namespace (`su -mm` / `--mount-master`) to automatically grant runtime permissions, `SYSTEM_ALERT_WINDOW`, `USE_FULL_SCREEN_INTENT`, `ROLE_DIALER`, and cache the system wallpaper.
+  - **Non-Root Mode**: Guides users through standard Android runtime permissions, optional Overlay / Full-Screen Intent settings, and Default Phone App setup (never spawns `su`).
+- **Instant Background Loading**: Zero blocking I/O on startup — wallpaper, contacts, and call logs load in parallel on `Dispatchers.IO` with in-memory caching (`DialerDataCache`) and background caller lookup in `CallController`.
+- **Smooth 120Hz Rendering & Data Indexing**: Cached `BlurEffect`, `ShaderBrush`, and `BorderStroke` objects, draw-phase-only `positionInRoot` tracking (no scroll recompositions), O(1) `ContactLookupIndex` matching in Recents/Keypad, direct `_ID` batch deletion for call logs, dynamic `ContentObserver` re-registration, and persistent favorites (`ContactsContract.Contacts.STARRED`).
+
 ### Native Incoming & Active Call Screen (`InCallService`)
 - Replaces the stock Android dialer and incoming call UI when set as the **Default Phone App**.
 - **3 Selectable Incoming Call Styles** (configurable in Settings):
@@ -70,11 +69,36 @@ If you are looking for an **iOS dialer for Android**, **iPhone call screen repla
 
 ## Screenshots
 
-<p align="center">
-  <img src="docs/screenshots/keypad.png" alt="iOS Dialer Keypad" width="270" />
-</p>
-
-> More screenshots of Recents, Contacts, and Active Call UI can be captured directly from your device.
+<table align="center">
+  <tr>
+    <td align="center">
+      <img src="docs/screenshots/keypad.png" alt="Dark Mode Keypad" width="240" /><br />
+      <sub><strong>Dark Mode — Keypad</strong></sub>
+    </td>
+    <td align="center">
+      <img src="docs/screenshots/photo_2_2026-12-18_15-09-33.jpg" alt="Light Mode Keypad" width="240" /><br />
+      <sub><strong>Light Mode — Keypad</strong></sub>
+    </td>
+    <td align="center">
+      <img src="docs/screenshots/photo_3_2026-12-18_15-09-33.jpg" alt="Recents and Favorites" width="240" /><br />
+      <sub><strong>Recents &amp; Favorites</strong></sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center">
+      <img src="docs/screenshots/photo_1_2026-12-18_15-09-33.jpg" alt="Expanded Recent Call Card" width="240" /><br />
+      <sub><strong>Expanded Recent Card</strong></sub>
+    </td>
+    <td align="center">
+      <img src="docs/screenshots/photo_5_2026-12-18_15-09-33.jpg" alt="Call History Modal" width="240" /><br />
+      <sub><strong>Call History Modal</strong></sub>
+    </td>
+    <td align="center">
+      <img src="docs/screenshots/photo_4_2026-12-18_15-09-33.jpg" alt="iOS Contact Profile" width="240" /><br />
+      <sub><strong>iOS Contact Profile</strong></sub>
+    </td>
+  </tr>
+</table>
 
 ---
 
@@ -82,8 +106,8 @@ If you are looking for an **iOS dialer for Android**, **iPhone call screen repla
 
 1. Download the latest `iOS-Dialer-v*.apk` from **[Releases](../../releases)**.
 2. Install the APK on any **Android 13+ (API 33+)** device.
-3. Open **iOS Dialer**, tap the **Settings (`⋮`)** menu button, and set **iOS Dialer** as your **Default Phone App**.
-4. Grant requested Phone, Contacts, Call Log, Notification, and Full-Screen / Overlay permissions for seamless lock-screen incoming calls.
+3. On first launch, choose **Root Access Mode** (auto-grants all permissions & overlay access) or **Non-Root Mode** (manual permission flow), then set **iOS Dialer** as your **Default Phone App**.
+4. You can also manage Default Phone App, Incoming Call Style, and Wallpaper Refresh anytime from **Recents → Settings (`⋮`)**.
 
 ---
 

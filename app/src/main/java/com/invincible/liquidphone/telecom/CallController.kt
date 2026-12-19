@@ -17,10 +17,15 @@ import androidx.compose.runtime.Immutable
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 import java.lang.ref.WeakReference
 
 @Immutable
@@ -46,6 +51,12 @@ object CallController {
     private var serviceRef: WeakReference<InCallService>? = null
     private val trackedCalls = mutableListOf<Call>()
     private val handler = Handler(Looper.getMainLooper())
+    private val lookupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var lookupJob: Job? = null
+    @Volatile
+    private var cachedLookupNumber: String? = null
+    @Volatile
+    private var cachedLookupResult: Pair<String, ImageBitmap?>? = null
 
     private val _uiState = MutableStateFlow(CallUiState())
     val uiState: StateFlow<CallUiState> = _uiState.asStateFlow()
@@ -104,6 +115,9 @@ object CallController {
     fun refreshState(context: Context? = serviceRef?.get()) {
         val call = primaryCall()
         if (call == null) {
+            lookupJob?.cancel()
+            cachedLookupNumber = null
+            cachedLookupResult = null
             _uiState.update {
                 CallUiState(
                     isMuted = it.isMuted,
@@ -117,15 +131,11 @@ object CallController {
         val details = call.details
         val rawHandle = details.handle?.schemeSpecificPart?.trim().orEmpty()
         val callerDisplay = details.callerDisplayName?.trim().orEmpty()
-        val resolved = if (context != null && rawHandle.isNotEmpty()) {
-            lookupContact(context, rawHandle)
-        } else {
-            null
-        }
+        val cached = if (rawHandle.isNotEmpty() && cachedLookupNumber == rawHandle) cachedLookupResult else null
 
-        val isSaved = !resolved?.first.isNullOrBlank()
+        val isSaved = !cached?.first.isNullOrBlank()
         val displayName = when {
-            isSaved -> resolved!!.first
+            isSaved -> cached!!.first
             callerDisplay.isNotEmpty() -> callerDisplay
             rawHandle.isNotEmpty() -> rawHandle
             else -> "Unknown Caller"
@@ -144,11 +154,35 @@ object CallController {
                 displayName = displayName,
                 phoneNumber = rawHandle.ifEmpty { "Private Number" },
                 isSavedContact = isSaved || callerDisplay.isNotEmpty(),
-                contactPhoto = resolved?.second ?: current.contactPhoto?.takeIf { current.phoneNumber == rawHandle },
+                contactPhoto = cached?.second ?: current.contactPhoto?.takeIf { current.phoneNumber == rawHandle },
                 connectTimeMillis = details.connectTimeMillis,
                 canHold = canHold,
                 disconnectReason = disconnectMsg
             )
+        }
+
+        // Perform contact lookup + bitmap decode off the main thread, cached per handle
+        val appContext = context?.applicationContext ?: serviceRef?.get()?.applicationContext
+        if (appContext != null && rawHandle.isNotEmpty() && cachedLookupNumber != rawHandle) {
+            cachedLookupNumber = rawHandle
+            cachedLookupResult = null
+            lookupJob?.cancel()
+            lookupJob = lookupScope.launch {
+                val resolved = lookupContact(appContext, rawHandle)
+                if (cachedLookupNumber != rawHandle) return@launch
+                cachedLookupResult = resolved
+                if (resolved != null) {
+                    val savedName = resolved.first
+                    _uiState.update { current ->
+                        if (current.phoneNumber != rawHandle) current
+                        else current.copy(
+                            displayName = savedName.ifBlank { current.displayName },
+                            isSavedContact = savedName.isNotBlank() || current.isSavedContact,
+                            contactPhoto = resolved.second ?: current.contactPhoto
+                        )
+                    }
+                }
+            }
         }
     }
 

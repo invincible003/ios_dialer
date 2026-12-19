@@ -181,6 +181,8 @@ class LiquidBackdropState(
     val blurredLayer: GraphicsLayer
 )
 
+private class PositionHolder(var offset: Offset = Offset.Zero)
+
 val LocalLiquidBackdrop = compositionLocalOf<LiquidBackdropState?> { null }
 val LocalLiquidOverlayBackdrop = compositionLocalOf<LiquidBackdropState?> { null }
 
@@ -434,6 +436,13 @@ fun LiquidBackdropHost(
 ) {
     val rawLayer = rememberGraphicsLayer()
     val blurredLayer = rememberGraphicsLayer()
+    val blurEffect = remember(blurRadiusPx) {
+        BlurEffect(
+            radiusX = blurRadiusPx,
+            radiusY = blurRadiusPx,
+            edgeTreatment = TileMode.Mirror
+        )
+    }
     val backdropState = remember(blurredLayer) { LiquidBackdropState(blurredLayer) }
 
     CompositionLocalProvider(LocalLiquidBackdrop provides backdropState) {
@@ -445,11 +454,9 @@ fun LiquidBackdropHost(
                         rawLayer.record {
                             this@drawWithContent.drawContent()
                         }
-                        blurredLayer.renderEffect = BlurEffect(
-                            radiusX = blurRadiusPx,
-                            radiusY = blurRadiusPx,
-                            edgeTreatment = TileMode.Mirror
-                        )
+                        if (blurredLayer.renderEffect != blurEffect) {
+                            blurredLayer.renderEffect = blurEffect
+                        }
                         blurredLayer.record {
                             drawLayer(rawLayer)
                         }
@@ -478,34 +485,51 @@ fun Modifier.liquidGlass(
     val accent = palette.accentPrimary
     val overlayBackdrop = LocalLiquidOverlayBackdrop.current
     val baseBackdrop = LocalLiquidBackdrop.current
-    var positionInRoot by remember { mutableStateOf(Offset.Zero) }
+    val positionHolder = remember { PositionHolder() }
     val shader = remember {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             RuntimeShader(IOS_GLASS_AGSL)
         } else null
     }
+    val shaderBrush = remember(shader) { shader?.let { ShaderBrush(it) } }
+    val borderStroke = remember(palette, isFloatingPill) {
+        BorderStroke(
+            width = if (isFloatingPill) 1.05.dp else 0.75.dp,
+            brush = Brush.verticalGradient(
+                colors = if (isFloatingPill) {
+                    listOf(
+                        Color.White.copy(alpha = if (palette.isDark) 0.44f else 0.92f),
+                        Color.White.copy(alpha = if (palette.isDark) 0.14f else 0.40f)
+                    )
+                } else {
+                    listOf(palette.hairlineTop, palette.hairlineBottom)
+                }
+            )
+        )
+    }
 
     this
         .clip(shape)
-        .onGloballyPositioned { positionInRoot = it.positionInRoot() }
+        .onGloballyPositioned { positionHolder.offset = it.positionInRoot() }
         .drawBehind {
+            val pos = positionHolder.offset
             if (enableBackdropSampling && (baseBackdrop != null || (isFloatingPill && overlayBackdrop != null))) {
                 clipRect {
                     if (isFloatingPill) {
                         scale(scaleX = 1.05f, scaleY = 1.05f, pivot = center) {
-                            translate(left = -positionInRoot.x, top = -positionInRoot.y) {
+                            translate(left = -pos.x, top = -pos.y) {
                                 baseBackdrop?.let { drawLayer(it.blurredLayer) }
                                 overlayBackdrop?.let { drawLayer(it.blurredLayer) }
                             }
                         }
                     } else if (baseBackdrop != null) {
-                        translate(left = -positionInRoot.x, top = -positionInRoot.y) {
+                        translate(left = -pos.x, top = -pos.y) {
                             drawLayer(baseBackdrop.blurredLayer)
                         }
                     }
                 }
             }
-            if (shader != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (shader != null && shaderBrush != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 shader.setFloatUniform("iResolution", size.width, size.height)
                 shader.setFloatUniform(
                     "uTint",
@@ -518,27 +542,12 @@ fun Modifier.liquidGlass(
                 shader.setFloatUniform("uPressed", pressed)
                 shader.setFloatUniform("uIsDark", if (palette.isDark) 1f else 0f)
                 shader.setFloatUniform("uIsFloatingPill", if (isFloatingPill) 1f else 0f)
-                drawRect(brush = ShaderBrush(shader))
+                drawRect(brush = shaderBrush)
             } else {
                 drawRect(effectiveTint)
             }
         }
-        .border(
-            BorderStroke(
-                width = if (isFloatingPill) 1.05.dp else 0.75.dp,
-                brush = Brush.verticalGradient(
-                    colors = if (isFloatingPill) {
-                        listOf(
-                            Color.White.copy(alpha = if (palette.isDark) 0.44f else 0.92f),
-                            Color.White.copy(alpha = if (palette.isDark) 0.14f else 0.40f)
-                        )
-                    } else {
-                        listOf(palette.hairlineTop, palette.hairlineBottom)
-                    }
-                )
-            ),
-            shape = shape
-        )
+        .border(borderStroke, shape = shape)
 }
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -611,7 +620,7 @@ fun LiquidLensCircle(
     val clearGlassDefault = if (palette.isDark) Color(0x1CFFFFFF) else Color(0x46FFFFFF)
     val effectiveTint = tintColor ?: clearGlassDefault
     val backdrop = LocalLiquidBackdrop.current
-    var positionInRoot by remember { mutableStateOf(Offset.Zero) }
+    val positionHolder = remember { PositionHolder() }
     val interactionSource = remember { MutableInteractionSource() }
     val isPressed by interactionSource.collectIsPressedAsState()
     val scale by animateFloatAsState(
@@ -629,6 +638,29 @@ fun LiquidLensCircle(
             RuntimeShader(LIQUID_LENS_CIRCLE_AGSL)
         } else null
     }
+    val shaderBrush = remember(shader) { shader?.let { ShaderBrush(it) } }
+    val borderStroke = remember(palette.isDark, isEmissive) {
+        BorderStroke(
+            width = 1.0.dp,
+            brush = Brush.linearGradient(
+                colors = if (isEmissive) {
+                    listOf(
+                        Color.White.copy(alpha = 0.34f),
+                        Color.White.copy(alpha = 0.08f),
+                        Color.White.copy(alpha = 0.22f)
+                    )
+                } else {
+                    listOf(
+                        Color.White.copy(alpha = if (palette.isDark) 0.52f else 0.92f),
+                        Color.White.copy(alpha = if (palette.isDark) 0.14f else 0.30f),
+                        Color.White.copy(alpha = if (palette.isDark) 0.28f else 0.55f)
+                    )
+                },
+                start = Offset.Zero,
+                end = Offset(220f, 220f)
+            )
+        )
+    }
 
     Box(
         modifier = modifier
@@ -637,18 +669,19 @@ fun LiquidLensCircle(
                 scaleY = scale
             }
             .clip(CircleShape)
-            .onGloballyPositioned { positionInRoot = it.positionInRoot() }
+            .onGloballyPositioned { positionHolder.offset = it.positionInRoot() }
             .drawBehind {
+                val pos = positionHolder.offset
                 if (backdrop != null && !isEmissive) {
                     clipRect {
                         scale(scaleX = 1.09f, scaleY = 1.09f, pivot = center) {
-                            translate(left = -positionInRoot.x, top = -positionInRoot.y) {
+                            translate(left = -pos.x, top = -pos.y) {
                                 drawLayer(backdrop.blurredLayer)
                             }
                         }
                     }
                 }
-                if (shader != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                if (shader != null && shaderBrush != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     shader.setFloatUniform("iResolution", size.width, size.height)
                     shader.setFloatUniform("iTime", shaderTime)
                     shader.setFloatUniform(
@@ -670,34 +703,12 @@ fun LiquidLensCircle(
                     shader.setFloatUniform("uPressed", pressGlow)
                     shader.setFloatUniform("uIsDark", if (palette.isDark) 1f else 0f)
                     shader.setFloatUniform("uIsEmissive", if (isEmissive) 1f else 0f)
-                    drawRect(brush = ShaderBrush(shader))
+                    drawRect(brush = shaderBrush)
                 } else {
                     drawRect(effectiveTint)
                 }
             }
-            .border(
-                BorderStroke(
-                    width = 1.0.dp,
-                    brush = Brush.linearGradient(
-                        colors = if (isEmissive) {
-                            listOf(
-                                Color.White.copy(alpha = 0.34f),
-                                Color.White.copy(alpha = 0.08f),
-                                Color.White.copy(alpha = 0.22f)
-                            )
-                        } else {
-                            listOf(
-                                Color.White.copy(alpha = if (palette.isDark) 0.52f else 0.92f),
-                                Color.White.copy(alpha = if (palette.isDark) 0.14f else 0.30f),
-                                Color.White.copy(alpha = if (palette.isDark) 0.28f else 0.55f)
-                            )
-                        },
-                        start = Offset.Zero,
-                        end = Offset(220f, 220f)
-                    )
-                ),
-                shape = CircleShape
-            )
+            .border(borderStroke, shape = CircleShape)
             .then(
                 if (onClick != null) {
                     Modifier.combinedClickable(

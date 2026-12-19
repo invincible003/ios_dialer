@@ -15,6 +15,7 @@
 
 # Keep Android manifest components & Telecom entrypoints
 -keep class com.invincible.liquidphone.DialerActivity { *; }
+-keep class com.invincible.liquidphone.OnboardingActivity { *; }
 -keep class com.invincible.liquidphone.InCallActivity { *; }
 -keep class com.invincible.liquidphone.telecom.LiquidInCallService { *; }
 -keep class com.invincible.liquidphone.telecom.CallActionReceiver { *; }
